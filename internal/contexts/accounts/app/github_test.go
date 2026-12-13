@@ -28,6 +28,7 @@ import (
 	"github.com/fabricahq/skillmart/internal/platform/database/databasetest"
 	"github.com/fabricahq/skillmart/internal/platform/postgrestest"
 	"github.com/fabricahq/trailguide/trailguide"
+	"github.com/jackc/pgx/v5"
 )
 
 const (
@@ -909,10 +910,10 @@ func TestADeliveryAppliesWhatGitHubSaysOfTheInstallationNow(t *testing.T) {
 	}
 }
 
-// Copies of one delivery that arrive together act once between them, and ask GitHub once: the account's GitHub
-// generation, which each application advances, advances once.
+// Copies of one delivery must overlap before either can commit. The second
+// delivery waits on the first installation lock and applies nothing.
 func TestSimultaneousCopiesOfADeliveryActOnce(t *testing.T) {
-	site, deliver, suspended := suspendable(t)
+	site, _, suspended := suspendable(t)
 	site.fake.Installations[0].Suspended = true
 	generation := func() int64 {
 		t.Helper()
@@ -921,24 +922,87 @@ func TestSimultaneousCopiesOfADeliveryActOnce(t *testing.T) {
 		return generation
 	}
 	before, readsBefore := generation(), site.fake.Requests(installationRoute)
-	errs := make([]error, 8)
-	var wg sync.WaitGroup
-	for i := range errs {
-		wg.Go(func() { errs[i] = deliver("delivery-1", "suspend") })
-	}
-	wg.Wait()
 
-	applied := 0
-	for _, err := range errs {
-		switch {
-		case err == nil:
-			applied++
-		case !errors.Is(err, domain.ErrRepeatedDelivery):
-			t.Errorf("a copy failed: %v", err)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	observer, err := pgx.Connect(ctx, site.connString)
+	if err != nil {
+		t.Fatalf("observe installation lock in test database: %v", err)
+	}
+	defer observer.Close(context.Background())
+
+	held, release := make(chan struct{}), make(chan struct{})
+	releaseRead := sync.OnceFunc(func() { close(release) })
+	var deliveries sync.WaitGroup
+	defer func() {
+		releaseRead()
+		cancel()
+		deliveries.Wait()
+	}()
+	var holding atomic.Bool
+	site.fake.Answering = func(path string) {
+		if path == "/app/installations/5" && holding.CompareAndSwap(false, true) {
+			close(held)
+			<-release
 		}
 	}
-	if applied != 1 || !suspended() {
-		t.Errorf("%d copies acted, suspended %t, want one", applied, suspended())
+
+	const body = `{"action":"suspend","installation":{"id":5,"app_id":42}}`
+	delivery := domain.Delivery{ID: "delivery-1", Event: "installation", Body: []byte(body), Signature: signature(webhookSecret, body)}
+	send := func() <-chan error {
+		done := make(chan error, 1)
+		deliveries.Go(func() { done <- site.accounts.Deliver(ctx, delivery) })
+		return done
+	}
+	first := send()
+	select {
+	case <-held:
+	case err := <-first:
+		t.Fatalf("first delivery returned before its installation lookup was held: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("wait for first installation lookup: %v", ctx.Err())
+	}
+
+	second := send()
+	var waiter, holder int32
+	waitFor(t, "the duplicate to wait for the first delivery's installation lock", func() bool {
+		select {
+		case err := <-second:
+			t.Fatalf("the duplicate returned before waiting for the first delivery's installation lock: %v", err)
+		default:
+		}
+		// The test database is private to this test. Its only active advisory
+		// lock belongs to the delivery paused in the fake installation lookup.
+		err := observer.QueryRow(ctx, `
+			SELECT waiting.pid, blocking.pid
+			FROM pg_locks AS waiting
+			JOIN pg_locks AS blocking
+			  ON blocking.locktype = waiting.locktype
+			 AND blocking.database = waiting.database
+			 AND blocking.classid = waiting.classid
+			 AND blocking.objid = waiting.objid
+			 AND blocking.objsubid = waiting.objsubid
+			 AND blocking.granted
+			 AND blocking.pid = ANY(pg_blocking_pids(waiting.pid))
+			WHERE waiting.locktype = 'advisory' AND NOT waiting.granted
+			  AND waiting.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+			LIMIT 1`).Scan(&waiter, &holder)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			t.Fatalf("observe the duplicate's installation lock wait: %v", err)
+		}
+		return err == nil
+	})
+	t.Logf("duplicate backend %d waited for the installation lock held by backend %d", waiter, holder)
+	releaseRead()
+
+	if err := <-first; err != nil {
+		t.Errorf("first delivery: %v, want success", err)
+	}
+	if err := <-second; !errors.Is(err, domain.ErrRepeatedDelivery) {
+		t.Errorf("duplicate delivery: %v, want ErrRepeatedDelivery", err)
+	}
+	if !suspended() {
+		t.Error("the delivery did not suspend the installation")
 	}
 	if after := generation(); after != before+1 {
 		t.Errorf("the generation advanced from %d to %d, want once", before, after)
